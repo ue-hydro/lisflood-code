@@ -130,6 +130,10 @@ class LisfloodModel_dyn(DynamicModel):
         # **************************************************************************************
         # **** Loop over vegetation fractions: 2. internal soil processes
         # **************************************************************************************
+        # OpenWQ coupling (inert unless option OpenWQ / OpenWQRecord): topsoil before the
+        # soil processes, for the infiltration that overflows layer 1a into 1b
+        if option.get('OpenWQ', False) or option.get('OpenWQRecord', False):
+            self.openwq_module.before_soil()
         self.soilloop_module.dynamic_soil()
 
         # -------------------------------------------------------------------
@@ -139,8 +143,14 @@ class LisfloodModel_dyn(DynamicModel):
         self.opensealed_module.dynamic()
 
         # *********  WATER USE   *************************
+        # OpenWQ coupling (inert unless option OpenWQ / OpenWQRecord): soil stores around
+        # the water use, for the irrigation and paddy-rice water put into them
+        if option.get('OpenWQ', False) or option.get('OpenWQRecord', False):
+            self.openwq_module.before_wateruse()
         self.riceirrigation_module.dynamic()
         self.waterabstraction_module.dynamic()
+        if option.get('OpenWQ', False) or option.get('OpenWQRecord', False):
+            self.openwq_module.after_wateruse()
          
         ## repeating lines below to create a variable with the correct structure ##
         maskinfo = MaskInfo.instance()

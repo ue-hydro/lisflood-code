@@ -23,8 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)                      # coupler.py + openwq_py*.so live here
 
 import numpy as np                            # noqa: E402
-from coupler import (LisfloodOpenWQCoupler, TRANSFERS, INFLOW_KEY, CASCADE_KEYS,   # noqa: E402
-                     read_owq_json)
+from coupler import (LisfloodOpenWQCoupler, TRANSFERS, INFLOWS, CASCADE_KEYS, LAND_KEYS,   # noqa: E402
+                     read_owq_json, mobile_species_from_master)
 
 
 def peak_rss_gb():
@@ -56,6 +56,22 @@ def main():
     ap.add_argument("--channel-scheme", choices=["implicit", "explicit"], default="implicit",
                     help="channel transport: implicit backward-Euler cascade (default) or plain explicit "
                          "openWQ transfers (runs made before the implicit scheme)")
+    ap.add_argument("--land-scheme", choices=["implicit", "explicit"], default=None,
+                    help="soil/groundwater transport: implicit (backward-Euler, joined to the channel "
+                         "cascade; default with the implicit channel) or explicit (plain openWQ transfers, "
+                         "runs before 2026-11-28)")
+    ap.add_argument("--structures", choices=["storage", "passthrough"], default="storage",
+                    help="lakes/reservoirs: their storage is part of the CHANNEL volume of their pixel "
+                         "(default) or ignored (runs before 2026-11-28)")
+    ap.add_argument("--water-use", choices=["pooled", "out"], default=None,
+                    help="abstracted water's solute goes where LISFLOOD's water goes (irrigated soils, "
+                         "paddy rice; pooled per water-use region; default with the implicit channel) or "
+                         "leaves the domain "
+                         "(runs before 2026-11-28)")
+    ap.add_argument("--rain-paths", choices=["through_topsoil", "solute_free"], default=None,
+                    help="bypass flow and soil surface runoff pass through topsoil 1a and carry its solute "
+                         "(default with the implicit land scheme) or carry none (runs before 2026-11-29; "
+                         "recordings without F_PREF_UZ/F_RUNOFF_CH replay this way)")
     ap.add_argument("--keep-load", action="store_true",
                     help="with --closed: keep the external load (tests the EWF input alone)")
     a = ap.parse_args()
@@ -83,11 +99,23 @@ def main():
     else:
         sub, dst_ix = None, dst_all
     ncells = int(sub.size) if sub is not None else ncells_all
+    # water-use regions (recordings made since 2026-11-28); a subset keeps its own part
+    # of a region that extends beyond it
+    region = np.asarray(st["wuse_region"]) if "wuse_region" in st.files else None
+    if region is not None and sub is not None:
+        region = region[sub]
     diag_dir = a.diag_dir or a.record_dir
 
     t0 = time.time()
-    cpl = LisfloodOpenWQCoupler(None, a.master_json, channel_scheme=a.channel_scheme)
-    cpl.setup(ncells, dst_ix.astype(np.int32), float(st["dtsec"]), substeps=nsub)
+    cpl = LisfloodOpenWQCoupler(None, a.master_json, channel_scheme=a.channel_scheme, land_scheme=a.land_scheme,
+                                structures=a.structures, water_use=a.water_use, rain_paths=a.rain_paths)
+    cpl.setup(ncells, dst_ix.astype(np.int32), float(st["dtsec"]), substeps=nsub, wuse_region=region)
+    if cpl.rain_paths == "through_topsoil" and steps:
+        miss = [k for k in ("F_PREF_UZ", "F_RUNOFF_CH") if k not in np.load(steps[0]).files]
+        if miss:
+            print(f"[replay] WARNING: recording has no {', '.join(miss)} (made before 2026-11-29): "
+                  "bypass flow and soil surface runoff carry no solute in this replay", flush=True)
+    print(f"[replay] rain_paths = {cpl.rain_paths}", flush=True)
     t_setup = time.time() - t0
     host = cpl._host
     nspec = host.num_species()
@@ -113,17 +141,13 @@ def main():
     out_keys = [(k2, s2) for k2, s2, d2 in TRANSFERS if d2 is None]
     pits = dst_ix < 0
     # mobile species (the only ones openWQ transports) from the generated BGC file
-    case = os.path.dirname(os.path.abspath(a.master_json))
-    bgc_path = read_owq_json(a.master_json)["MODULES"]["BIOGEOCHEMISTRY"]["MODULE_CONFIG_FILEPATH"]
-    bgc = read_owq_json(os.path.join(case, bgc_path))
-    species = [bgc["CHEMICAL_SPECIES"]["LIST"][k] for k in sorted(bgc["CHEMICAL_SPECIES"]["LIST"], key=int)]
-    mobile = [species.index(s2) for s2 in bgc["CHEMICAL_SPECIES"].get("BGC_GENERAL_MOBILE_SPECIES", species)]
+    species, mobile = mobile_species_from_master(a.master_json)
     bud = {"in": 0.0, "out": 0.0, "m_start": None}
 
     def on_substep(k, vk, flux):
         if bud["m_start"] is None:                   # after IC seeding, before any transfer
             bud["m_start"] = sum(host.total_mass(j) for j in range(nspec))
-        bud["in"] += float(np.sum(flux[INFLOW_KEY])) * sum(ewf_conc.values())
+        bud["in"] += sum(float(np.sum(flux[key])) for key, _ in INFLOWS) * sum(ewf_conc.values())
         ic = cpl._icmp
         implicit = cpl.channel_scheme == "implicit"
         if implicit and cpl.cascade_out is not None:
@@ -136,6 +160,8 @@ def main():
         for key, src in out_keys + [("CH_DOWN", "CHANNEL")]:
             if implicit and key in CASCADE_KEYS:
                 continue
+            if cpl.land_scheme == "implicit" and key in LAND_KEYS:
+                continue                    # routed by the implicit land cascade: counted in cascade_out
             with np.errstate(divide="ignore", invalid="ignore"):
                 frac = np.where(vk[src] > 0, flux[key] / vk[src], 1.0)
             frac = np.minimum(frac, 1.0)
@@ -155,21 +181,24 @@ def main():
         if sub is not None:
             f = {k: (v[sub] if v.ndim == 1 and v.size == ncells_all else v) for k, v in f.items()}
         if a.closed:
-            for key in ([] if a.keep_load else [INFLOW_KEY]) + [k2 for k2, _, d2 in TRANSFERS if d2 is None]:
-                f["F_" + key] = np.zeros_like(f["F_" + key])
+            for key in ([] if a.keep_load else [k2 for k2, _ in INFLOWS]) + [k2 for k2, _, d2 in TRANSFERS if d2 is None]:
+                if "F_" + key in f:
+                    f["F_" + key] = np.zeros_like(f["F_" + key])
             f["F_CH_DOWN"] = np.where(pits, 0.0, f["F_CH_DOWN"])
         ts = time.time()
         cpl.advance(f, on_substep=None if a.no_budget else on_substep)
         dt = time.time() - ts
         mass = [host.total_mass(k) for k in range(nspec)]
         d = cpl.diag[-1]
-        resid = (sum(mass) - bud["m_start"] - bud["in"] + bud["out"]) if bud["m_start"] else float("nan")
+        # pooled water use puts part of the withdrawn (out-of-domain) mass back into soils
+        back = float(np.sum(cpl.pool_returned)) if cpl.pool_returned is not None else 0.0
+        resid = (sum(mass) - bud["m_start"] - bud["in"] + bud["out"] - back) if bud["m_start"] else float("nan")
         rows.append([d["date"], round(dt, 2), round(peak_rss_gb(), 3),
-                     d["channel_cfl_gt1_cells"]] + mass + [bud["in"], bud["out"], resid])
+                     d["channel_cfl_gt1_cells"]] + mass + [bud["in"], bud["out"] - back, resid])
         print(f"[replay] step {i}/{len(steps)} {d['date']}: {dt:.1f} s, "
               f"peak RSS {peak_rss_gb():.2f} GB, domain mass (g) "
               + ", ".join(f"{m:.6e}" for m in mass)
-              + f" | cum in {bud['in']:.4e} out {bud['out']:.4e} budget resid {resid:.3e} g"
+              + f" | cum in {bud['in']:.4e} out {bud['out'] - back:.4e} budget resid {resid:.3e} g"
               + (f" ({resid / bud['m_start']:.2e} of start mass)" if bud["m_start"] else ""),
               flush=True)
     t_run = time.time() - t_run
@@ -190,7 +219,7 @@ def main():
                 substeps=nsub, steps=len(steps), setup_s=round(t_setup, 1),
                 run_s=round(t_run, 1), s_per_step=round(t_run / len(steps), 1),
                 peak_rss_gb=round(peak_rss_gb(), 2), openwq_out_bytes=out_bytes,
-                n_budget_start_g=bud["m_start"], n_ewf_in_g=bud["in"], n_out_of_domain_g=bud["out"],
+                n_budget_start_g=bud["m_start"], n_ewf_in_g=bud["in"], n_out_of_domain_g=rows[-1][-2],
                 n_budget_residual_g=rows[-1][-1],
                 n_budget_residual_rel=(rows[-1][-1] / bud["m_start"]) if bud["m_start"] else None)
     with open(os.path.join(diag_dir, "replay_summary.json"), "w") as fh:

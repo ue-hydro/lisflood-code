@@ -385,3 +385,51 @@ def test_implicit_channel_bounded_and_conservative(tmp_path):
     # of its own mass plus 1/5 of what arrives (10 * 4/14)
     assert cend[0] == pytest.approx(10 / 14)
     assert cend[1] == pytest.approx(0.2 + 10 * (4 / 14) * 0.2)
+
+
+# --------------------------------------------------------------------------- rain paths through topsoil 1a
+def _rain_run(tmp_path, rain_paths, pref=3.0, runoff=1.0):
+    """One cell: SOIL_TOP_A (V = 1, mass 1) passes bypass flow ``pref`` to UPPER_ZONE and
+    soil surface runoff ``runoff`` to its CHANNEL (an outlet with no outflow)."""
+    c = LisfloodOpenWQCoupler(None, tmp_path / "openWQ_master.json", host_factory=MassHost,
+                              ext_flux_names=[], rain_paths=rain_paths)
+    c.setup(1, np.array([-1], dtype=np.int32), 86400.0, substeps=1)
+    f = {"date": np.array([2015, 1, 2, 0, 0]), "T": np.full(1, 5.0)}
+    for comp in COMPARTMENTS:
+        f["V0_" + comp] = np.full(1, 1.0)
+        f["V1_" + comp] = np.full(1, 1.0)
+    for k in ["INFIL_TOPA", "INFIL_TOPB"] + [t[0] for t in TRANSFERS]:
+        f["F_" + k] = np.zeros(1)
+    f["F_PREF_UZ"], f["F_RUNOFF_CH"] = np.full(1, pref), np.full(1, runoff)
+    h = c._host
+    c.advance(f)                                        # priming step
+    for i in h.mass:
+        h.mass[i][:] = 0.0
+    h.mass[c._icmp["SOIL_TOP_A"]][:] = 1.0
+    h.out = 0.0
+    c.advance(f)
+    return {comp: float(h.mass[c._icmp[comp]][0]) for comp in COMPARTMENTS}, h.out
+
+
+def test_rain_paths_default_follows_land_scheme(tmp_path):
+    mk = lambda **kw: LisfloodOpenWQCoupler(None, tmp_path / "openWQ_master.json", host_factory=MassHost,
+                                            ext_flux_names=[], **kw)
+    assert mk().rain_paths == "through_topsoil"
+    assert mk(channel_scheme="explicit").rain_paths == "solute_free"
+    with pytest.raises(ValueError):
+        mk(land_scheme="explicit", water_use="out", rain_paths="through_topsoil")
+
+
+def test_rain_paths_through_topsoil_carry_topsoil_solute(tmp_path):
+    m, out = _rain_run(tmp_path, "through_topsoil")
+    # backward-Euler weights of SOIL_TOP_A: keeps V/(V+F) = 1/5, bypass 3/5 -> UZ, runoff 1/5 -> channel
+    assert m["SOIL_TOP_A"] == pytest.approx(0.2)
+    assert m["UPPER_ZONE"] == pytest.approx(0.6)
+    assert m["CHANNEL"] == pytest.approx(0.2)
+    assert sum(m.values()) + out == pytest.approx(1.0)
+
+
+def test_rain_paths_solute_free_moves_nothing(tmp_path):
+    m, out = _rain_run(tmp_path, "solute_free")
+    assert m["SOIL_TOP_A"] == pytest.approx(1.0)
+    assert m["UPPER_ZONE"] == 0.0 and m["CHANNEL"] == 0.0 and out == 0.0
