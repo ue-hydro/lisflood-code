@@ -19,6 +19,8 @@ official LDD, and writes everything the later steps need:
 usage:
   python make_basin.py OUT_DIR --pour-point LAT,LON [--area-km2 A] [--search-cells 3]
          [--name NAME] [--root ROOT_FLAT_DIR]
+  python make_basin.py OUT_DIR --rivers-only rivers_min200.shp --river-min-km2 200
+         (river network alone, from the existing cells.csv)
 """
 import argparse
 import json
@@ -135,7 +137,11 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--river-min-km2", type=float, default=1000.0,
                     help="channel cells drawn in rivers.shp (the templates' river_network_shapefile)")
-    ap.add_argument("--pour-point", required=True, help="LAT,LON")
+    ap.add_argument("--rivers-only", default=None, metavar="FILE.shp",
+                    help="only (re)write the river network from OUT_DIR/cells.csv into FILE.shp "
+                         "(in OUT_DIR) with --river-min-km2, e.g. a finer network for placing "
+                         "observation stations by upstream area; nothing else is touched")
+    ap.add_argument("--pour-point", default=None, help="LAT,LON")
     ap.add_argument("--area-km2", type=float, default=None,
                     help="reported drainage area; the snapped cell is the one closest to it")
     ap.add_argument("--search-cells", type=int, default=3)
@@ -146,6 +152,13 @@ def main():
     root = Path(a.root)
     out = Path(a.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if a.rivers_only:
+        import pandas as pd
+        n_riv = write_rivers(pd.read_csv(out / "cells.csv"), out / Path(a.rivers_only).name, a.river_min_km2)
+        print(f"{Path(a.rivers_only).name}: {n_riv} channel cells with upstream area >= {a.river_min_km2:g} km2")
+        return
+    if not a.pour_point:
+        ap.error("--pour-point is required")
     lat0, lon0 = [float(v) for v in a.pour_point.split(",")]
 
     ldd, lat, lon = read_band(root / "ldd_repaired.nc")
