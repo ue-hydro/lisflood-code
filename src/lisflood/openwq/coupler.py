@@ -181,11 +181,19 @@ def ewf_names_from_master(master_json):
 def mobile_species_from_master(master_json):
     """(species names in openWQ's order, indices of the mobile ones) from the
     generated biogeochemistry file (CHEMICAL_SPECIES LIST + BGC_GENERAL_MOBILE_SPECIES):
-    openWQ's advection moves only the mobile species. None if not determinable."""
+    openWQ's advection moves only the mobile species. None if not determinable.
+    PHREEQC module: openWQ's species are the PhreeqcRM components in PhreeqcRM's
+    order (H2O, H, O, Charge, then the elements alphabetically, as the engine log
+    lists them); the mobile ones are BGC_GENERAL_MOBILE_SPECIES."""
     try:
         case = os.path.dirname(os.path.abspath(master_json))
-        path = read_owq_json(master_json)["MODULES"]["BIOGEOCHEMISTRY"]["MODULE_CONFIG_FILEPATH"]
-        cs = read_owq_json(os.path.join(case, path))["CHEMICAL_SPECIES"]
+        bgc = read_owq_json(master_json)["MODULES"]["BIOGEOCHEMISTRY"]
+        mod = read_owq_json(os.path.join(case, bgc["MODULE_CONFIG_FILEPATH"]))
+        if str(bgc.get("MODULE_NAME", "")).upper() == "PHREEQC":
+            mobile = list(mod["BGC_GENERAL_MOBILE_SPECIES"])
+            species = ["H2O", "H", "O", "Charge"] + sorted(m for m in mobile if m not in ("H2O", "H", "O", "Charge"))
+            return species, [species.index(s) for s in mobile]
+        cs = mod["CHEMICAL_SPECIES"]
         species = [cs["LIST"][k] for k in sorted(cs["LIST"], key=int)]
         mobile = cs.get("BGC_GENERAL_MOBILE_SPECIES", species)
         return species, [species.index(s) for s in mobile]
